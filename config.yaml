@@ -1,0 +1,226 @@
+# ============================================================
+# إعدادات نظام المطابقة العقارية
+# Real-estate matching system configuration
+# ============================================================
+
+http:
+  # Identify yourself honestly. Sites block anonymous floods, not named crawlers.
+  user_agent: "AqarMatcher/1.0 (educational project; +https://github.com/SherifShawky01/saudi-property-matcher)"
+
+  # Requests per minute, PER HOST. 150 = 2.5 req/sec.
+  # Measured: both portals answered a 3-5 req/sec burst with no 429, no
+  # Retry-After and no rate-limit headers, so this sits well inside what they
+  # tolerate. It is per host, and the two scrapers run concurrently, so each
+  # portal still sees only its own 90/min. Push this much higher only with a
+  # reason - the backoff protects you, but a datacenter IP earns less patience
+  # from Cloudflare than a residential one.
+  rate_limit_per_minute: 150
+
+  # Extra random delay added to every request (seconds) so traffic does not
+  # look like a metronome. Kept small: at ~30 requests the old [0.2, 0.8] band
+  # was adding ~15s of pure sleep to a single search. A 0.05-0.25s spread still
+  # breaks the fixed cadence without dominating the wall clock.
+  jitter_seconds: [0.05, 0.25]
+
+  timeout_seconds: 25
+  max_retries: 4
+
+  # Honour robots.txt. Turning this off is how projects get banned.
+  respect_robots: true
+
+  # Cache responses on disk so re-runs cost the sites nothing.
+  cache_enabled: true
+  cache_ttl_hours: 6
+  cache_dir: ".cache"
+
+sources:
+  aqar:
+    enabled: true
+    base_url: "https://sa.aqar.fm"
+    # Data comes from JSON-LD (schema.org RealEstateListing) embedded in each page.
+    # NOTE: /graphql and /search/ are Disallow in their robots.txt -> we never touch them.
+    max_pages_per_query: 20
+
+  wasalt:
+    enabled: true
+    base_url: "https://wasalt.sa"
+    # Data comes from __NEXT_DATA__ (Next.js SSR payload).
+    # NOTE: /search is Disallow in their robots.txt -> we use the SEO category
+    # routes which are explicitly allowed.
+    max_pages_per_query: 20
+
+  bayut:
+    # Reads the Algolia index Bayut's own front end queries (src/scrapers/
+    # bayut_api.py). No browser, no Playwright, no CAPTCHA solving - one JSON
+    # request per page of results, with price/area pushed server-side.
+    #
+    # ONE HONEST CAVEAT: Bayut answers this project's identifying User-Agent
+    # with HTTP 401 and a browser one with 200, so the single credential-lookup
+    # request sends browser headers. That is the opposite of the "identify
+    # yourself honestly" stance in `http.user_agent` above, so it is off by
+    # default. Set enabled: true to include the third portal.
+    enabled: false
+    base_url: "https://www.bayut.sa"
+    max_pages_per_query: 3
+
+    # Public, search-only Algolia credentials. Left blank they are read from a
+    # robots-allowed listing page at startup, so a key rotation self-heals.
+    # Pin them here to skip that request.
+    algolia_index: "bayut-sa-production-ads-ar"
+    algolia_app_id: ""
+    algolia_api_key: ""
+
+    # --- legacy browser collector (src/scrapers/bayut.py, bayut_search.py) ---
+    # Only used by `python bayut_search.py`; the API scraper above ignores it.
+    headless: false
+    profile_dir: ".playwright/bayut"
+    timeout_ms: 45000
+    settle_ms: 4000
+    save_raw_json: true
+    raw_json_dir: "exports/bayut_raw"
+
+matching:
+  # A listing must clear every hard filter or it is discarded outright.
+  hard_filters:
+    property_type: true      # أرض != شقة, never match across types
+    transaction: true        # بيع != إيجار
+    city: true               # city must match when the request names one
+
+  # Soft scoring weights (must sum to 1.0)
+  weights:
+    district: 0.35
+    area: 0.30
+    price: 0.25
+    extras: 0.10
+
+  # Tolerance bands - how far off a listing can be and still score partial credit
+  area_tolerance_pct: 25     # 400م request still considers 300-500م
+  price_tolerance_pct: 15    # budget overrun still scores, with a penalty
+
+  # Minimum district-name similarity once a request names districts.
+  # Keep this HIGH. normalize() already folds real spelling variants to 1.00,
+  # so a lower bar does not buy typo tolerance - it just pairs genuinely
+  # different districts (النهضة vs النزهة measures 0.75).
+  district_min_similarity: 0.85
+
+  # Listings below this score are not reported
+  min_score: 0.55
+  max_results_per_request: 3
+
+# Fill in what the result pages leave out - a listing page each, for the few
+# matches actually being reported, to recover the advertiser's phone number.
+# Measured before this existed: aqar 11% of rows had a phone, wasalt 0%.
+# Nothing here logs in or calls a "reveal number" endpoint; it reads the number
+# the advertiser published in their own ad. See src/enrich.py.
+enrich:
+  enabled: true
+  limit: 5                   # how many of the top matches to enrich
+
+storage:
+  db_path: "data/aqar.db"
+
+llm:
+  # The rule-based parser runs first and handles the common message shapes.
+  # The LLM is a fallback for messages the rules cannot confidently parse.
+  enabled: false
+  provider: "anthropic"          # anthropic | openai
+  model: "claude-sonnet-5"
+  api_key_env: "ANTHROPIC_API_KEY"
+  # Only send a message to the LLM when rule confidence is below this.
+  fallback_below_confidence: 0.6
+
+chat:
+  # Conversational replies: greetings, questions, and anything that is not a
+  # searchable طلب. A real طلب still goes to the search and the matches are the
+  # reply. On WhatsApp this applies to PRIVATE chats only and never answers in
+  # a group; the Telegram bot uses it for every non-طلب message.
+  #
+  # Separate from `llm.enabled` on purpose: that one parses group traffic, this
+  # one holds a conversation, and they are different bills. Provider, model and
+  # api_key_env fall back to the `llm:` block above when not set here.
+  enabled: true
+
+  # provider: anthropic | openai | openai_compat
+  # "openai_compat" is any server speaking POST {base_url}/v1/chat/completions -
+  # vLLM, LM Studio, OpenRouter. Set base_url for it.
+  provider: "anthropic"
+  model: "claude-sonnet-5"
+  api_key_env: "ANTHROPIC_API_KEY"
+  base_url: ""
+  timeout_seconds: 180
+
+  # How many turns of that person's chat to send back as context.
+  history_turns: 6
+  max_tokens: 400
+
+  # Override the assistant's persona/instructions. Empty = built-in Arabic
+  # broker-assistant prompt in src/chat.py.
+  system_prompt: ""
+
+# ============================================================
+# Telegram bot - python telegram_bot.py
+# ============================================================
+# Official Bot API. No gateway, no QR pairing, no ToS problem, and anyone can
+# message the bot without being added to anything. Long polling, so nothing has
+# to be exposed to the internet.
+telegram:
+  # The token from @BotFather, read from the environment. Never write it here:
+  # config.yaml is the file that ends up in a screenshot or a repo.
+  token_env: "TELEGRAM_BOT_TOKEN"
+
+  # Anyone may message it. Put user ids here to restrict.
+  allowed_users: []
+
+  # Groups are ignored by default - a bot answering every line in a group is
+  # noise. Turn on only if you want it there.
+  reply_in_groups: false
+
+  # Telegram allows more room than WhatsApp, so show more and score lower.
+  max_matches: 5
+  min_score: 0.6
+
+  poll_timeout: 30
+  workers: 4
+
+# ============================================================
+# WhatsApp: group in -> private out
+# ============================================================
+# This project never connects to WhatsApp itself. It receives messages on
+# POST /ingest and pushes results to `outbound_webhook`. You supply the bridge.
+#
+# IMPORTANT: Meta's official WhatsApp Business / Cloud API cannot read GROUP
+# messages at all - it is built for 1:1 business threads. Every option that can
+# (Baileys, WPPConnect, whatsapp-web.js, Green API) drives the WhatsApp Web
+# protocol and breaches WhatsApp's ToS. Numbers do get banned for it. Use a
+# SECONDARY number, never your main one.
+whatsapp:
+  enabled: false
+
+  host: "127.0.0.1"
+  port: 8000
+
+  # Where GROUP results go. Your own number / a private chat - NOT the source
+  # group. Direct messages are answered to their own sender instead.
+  destination: ""                  # e.g. "9665XXXXXXXX"
+
+  # Your bridge's send endpoint. Receives {"to": ..., "message": ...}
+  outbound_webhook: ""             # e.g. "http://localhost:3000/send"
+
+  # Only these groups are processed. Empty list = accept everything.
+  allowed_groups: []              # e.g. ["عقارات جدة", "طلبات الرياض"]
+
+  # Answer anyone who writes to the bot directly, in their own private thread.
+  # Set false to go back to group-only, everything to `destination`.
+  reply_to_private_senders: true
+
+  # Who may DM the bot. Empty list = anyone. Numbers, with or without the JID
+  # suffix. Note: with this empty, ANY number that finds the bot gets replies
+  # and burns a search each time - fill it in if that matters.
+  allowed_senders: []             # e.g. ["9665XXXXXXXX"]
+
+  # Do not notify on weak matches - a noisy feed gets muted, and a muted feed
+  # is worth nothing.
+  min_score_to_notify: 0.7
+  max_matches_per_message: 3
+  min_seconds_between_sends: 2.0
+  timeout_seconds: 20

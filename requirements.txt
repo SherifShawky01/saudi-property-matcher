@@ -1,0 +1,13 @@
+requests>=2.32.0
+beautifulsoup4>=4.12.0
+lxml>=5.2.0
+rapidfuzz>=3.9.0
+PyYAML>=6.0.1
+python-dotenv>=1.0.1
+
+# Optional - only needed if you enable the LLM parser (see src/parsing/llm.py)
+# anthropic>=0.40.0
+# openai>=1.50.0
+
+# Optional browser dependency - required only when sources.bayut.enabled=true
+playwright>=1.54.0
